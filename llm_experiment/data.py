@@ -30,7 +30,7 @@ def fetch_random_pages(target_pages: int = 30) -> list[dict[str, Any]]:
             "action": "query",
             "generator": "random",
             "grnnamespace": "0",
-            "grnlimit": str(min(target_pages - len(pages) + 5, 50)),
+            "grnlimit": "10",
             "prop": "extracts|info",
             "inprop": "url",
             "explaintext": "1",
