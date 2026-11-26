@@ -1,0 +1,11 @@
+{
+  "architecture_version": "1.0.0",
+  "architecture_revision": 0,
+  "architecture_notes": "Baseline decoder-only byte Transformer.",
+  "vocab_size": 256,
+  "block_size": 128,
+  "n_layer": 2,
+  "n_head": 4,
+  "n_embd": 128,
+  "dropout": 0.1
+}

@@ -1,0 +1,108 @@
+name: Weekly model refresh
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-model-refresh
+  cancel-in-progress: false
+
+jobs:
+  train-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Fetch fresh weekly data
+        run: python -m llm_experiment.data --output-dir data --pages 30
+
+      - name: Download previous successful release
+        id: previous
+        shell: bash
+        run: |
+          mkdir -p prior
+          latest_tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""' 2>/dev/null || true)"
+          if [[ -n "$latest_tag" ]]; then
+            echo "Found previous release: $latest_tag"
+            gh release download "$latest_tag"               --repo "$GITHUB_REPOSITORY"               --dir prior               --pattern "model-config.json"               --pattern "shard-manifest.json"               --pattern "model-*.bin"
+            if [[ -f prior/shard-manifest.json ]]; then
+              python -m llm_experiment.shards join                 --manifest prior/shard-manifest.json                 --output prior/model.pt
+            fi
+          else
+            echo "No previous release; starting from the baseline architecture."
+          fi
+          if [[ -f prior/model-config.json ]]; then
+            echo "has_previous=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_previous=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create next architecture configuration
+        run: |
+          if [[ -f prior/model-config.json ]]; then
+            python -m llm_experiment.upgrade               --previous-config prior/model-config.json               --output artifacts/model-config.json
+          else
+            python -m llm_experiment.upgrade               --output artifacts/model-config.json
+          fi
+
+      - name: Train and evaluate candidate model
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          if [[ -f prior/model.pt ]]; then
+            python -m llm_experiment.train               --data-dir data               --config artifacts/model-config.json               --output-dir artifacts               --max-iters 500               --batch-size 8               --eval-interval 100               --device cpu               --previous-checkpoint prior/model.pt
+          else
+            python -m llm_experiment.train               --data-dir data               --config artifacts/model-config.json               --output-dir artifacts               --max-iters 500               --batch-size 8               --eval-interval 100               --device cpu
+          fi
+
+      - name: Package checkpoint into release-sized shards
+        run: |
+          python -m llm_experiment.shards split             --input artifacts/model.pt             --output-dir artifacts/release-assets             --max-shard-mib 900
+          cp data/data-manifest.json artifacts/data-manifest.json
+          cp artifacts/release-assets/shard-manifest.json artifacts/shard-manifest.json
+          cat > artifacts/MODEL_CARD.md <<'MODEL_CARD'
+          # LLM Experiment — Weekly Model
+
+          This is a small byte-level decoder-only Transformer trained from scratch or
+          warm-started from shape-compatible tensors in the preceding release.
+
+          - Architecture configuration: model-config.json
+          - Evaluation: metrics.json
+          - Training-data provenance and page attribution: data-manifest.json
+          - Checkpoint integrity and shard list: shard-manifest.json
+
+          The training sample contains Wikipedia text. Review the page-level source
+          URLs and CC BY-SA attribution/share-alike terms in the data manifest before
+          redistributing this checkpoint. The model is experimental and can generate
+          inaccurate or incoherent text; it is not a verified knowledge base.
+          MODEL_CARD
+
+      - name: Publish dated GitHub Release
+        shell: bash
+        run: |
+          tag="weekly-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag"             artifacts/model-config.json             artifacts/metrics.json             artifacts/data-manifest.json             artifacts/shard-manifest.json             artifacts/MODEL_CARD.md             artifacts/release-assets/model-*.bin             --repo "$GITHUB_REPOSITORY"             --title "Weekly model refresh ${tag}"             --generate-notes
