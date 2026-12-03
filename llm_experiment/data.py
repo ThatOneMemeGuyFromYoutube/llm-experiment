@@ -24,7 +24,10 @@ USER_AGENT = (
 def fetch_random_pages(target_pages: int = 30) -> list[dict[str, Any]]:
     pages: list[dict[str, Any]] = []
     attempts = 0
-    while len(pages) < target_pages and attempts < 4:
+    # Random pages are filtered for length and disambiguation pages, so a
+    # batch of ten often yields far fewer than ten training examples.
+    max_attempts = max(12, target_pages * 2)
+    while len(pages) < target_pages and attempts < max_attempts:
         attempts += 1
         query = {
             "action": "query",
