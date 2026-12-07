@@ -4,11 +4,12 @@ A small, from-scratch byte-level causal language model implemented in PyTorch.
 
 ## What this repository does
 
-- Trains a compact decoder-only Transformer on a fresh daily sample from English Wikipedia, Wikibooks, and Wikivoyage.
-- Warm-starts parameters whose names and shapes still match the previous release, so new layers can be added without discarding all learned weights.
+- Trains a compact decoder-only Transformer on fresh daily text from technical wikis and an open human conversation dataset.
+- Warm-starts compatible model tensors and restores AdamW optimizer moments from the last successful release.
+- Replays the previous release's fresh training corpus once, while older knowledge persists in the model weights.
 - Advances the architecture conservatively on each successful daily run (depth first, then width), within explicit size limits.
-- Evaluates the candidate model and records its configuration, dataset provenance, and metrics.
-- Publishes model checkpoints as GitHub Release assets, split into files no larger than **900 MiB**.
+- Evaluates the candidate model and records its configuration, source provenance, dataset checksums, and metrics.
+- Publishes every successful checkpoint as a dated GitHub Release. Each checkpoint shard is at most **900 MiB**; the packager creates as many shards as the real checkpoint requires.
 
 The model is intentionally a small experiment, not a competitive general-purpose assistant. It learns next-byte continuation from its training corpus and may produce incoherent or factually incorrect text.
 
@@ -16,62 +17,80 @@ The model is intentionally a small experiment, not a competitive general-purpose
 
 Requires Python 3.10+ and PyTorch. Install dependencies and fetch a small training corpus:
 
-```bash
+\`\`\`bash
 python -m pip install -r requirements.txt
-python -m llm_experiment.data --output-dir data
+python -m llm_experiment.data --output-dir data --cache-dir data-cache
 python -m llm_experiment.upgrade --output artifacts/model-config.json
 python -m llm_experiment.train --data-dir data --config artifacts/model-config.json --output-dir artifacts
 python -m llm_experiment.generate --checkpoint artifacts/model.pt --prompt "The history of"
-```
+\`\`\`
 
-By default, the collector rotates across all configured English-language sources:
+By default, the collector samples from these sources:
 
-- **Wikipedia** — general encyclopedia articles.
-- **Wikibooks** — textbooks and manuals.
-- **Wikivoyage** — travel guides.
+- **Wikipedia, Wikibooks, and Wikivoyage** — general reference, textbooks, and travel guides.
+- **Gentoo Wiki** — Linux distribution administration, packages, and system internals. Its default content license is CC BY-SA 4.0 unless a page says otherwise.
+- **Official NixOS Wiki** — Nix, NixOS configuration, packages, and declarative system management. Its content is licensed under MIT.
+- **OpenAssistant Conversations (OASST1)** — a pinned, Apache-2.0 human conversation dataset. The collector uses English prompt/answer pairs and excludes deleted, synthetic, negatively reviewed, or explicitly flagged spam/PII/inappropriate/hate/sexual-content messages.
+
+The OpenAssistant source file is pinned to a dataset revision and its downloaded bytes are SHA-256 hashed. The compressed file is cached locally; GitHub Actions also caches it between daily runs.
 
 To select a subset, pass comma-separated source IDs:
 
-```bash
-python -m llm_experiment.data --output-dir data --pages 30 --sources wikipedia,wikibooks
-```
+\`\`\`bash
+python -m llm_experiment.data --output-dir data --cache-dir data-cache --pages 30 --sources wikipedia,gentoo,nixos,openassistant
+\`\`\`
 
 For a CPU-friendly local smoke run:
 
-```bash
+\`\`\`bash
 python -m llm_experiment.train --data-dir data --config configs/default.json --output-dir artifacts --max-iters 20 --device cpu
-```
+\`\`\`
 
-## Daily releases
+## Daily releases and continuous training
 
 GitHub Actions runs every day at 04:17 UTC and can also be started manually from the Actions tab. Each run:
 
-1. Fetches a fresh sample from English Wikipedia, Wikibooks, and Wikivoyage through their MediaWiki APIs. Collection rotates among the selected sources and can continue if one source is temporarily unavailable.
-2. Derives the next bounded architecture configuration from the previous successful release.
-3. Warm-starts compatible tensors from the previous release, trains on the new sample, and evaluates on a held-out split.
-4. Writes a model card and provenance manifest, then publishes the checkpoint and metadata to a dated GitHub Release.
+1. Collects fresh wiki articles and OpenAssistant conversation pairs, then writes a page/message-level provenance manifest and train/validation SHA-256 hashes.
+2. Saves the fresh training text as \`training-corpus.txt\` for the next cycle.
+3. Downloads the latest successful release, verifies and reassembles its checkpoint shards, and loads all compatible model tensors.
+4. Restores compatible AdamW optimizer slots by stable parameter name and tensor shape. New architecture parameters, or parameters whose shapes changed, start with fresh initialization/state.
+5. Verifies the prior release's \`training-corpus.txt\` against its data-manifest checksum and replays that one-cycle corpus alongside the new data. Replayed page/message provenance is marked in the current manifest.
+6. Trains, evaluates on the held-out split, packages the real checkpoint and metadata, then publishes a dated release only if every preceding step succeeds.
 
-The workflow only creates a release after the training and validation steps succeed. The workflow does not rewrite its own source code. Architecture upgrades are deliberately limited to a versioned configuration progression so they are inspectable and reproducible.
+This is continuous **weight and optimizer-state training**, not a full uninterrupted process: each daily run starts a new process and optimizer object, then restores the saved AdamW moments. The previous run's fresh text is replayed once; older corpora are not all concatenated forever, because that would make daily training grow without bound. Their learned information remains in the model weights and optimizer state.
 
-## Release files and weight shards
+The first run after enabling resumable checkpoints may warm-start weights from an older release but cannot restore optimizer state or replay text if that release did not contain those assets. It writes both assets; subsequent runs restore/replay them.
 
-The checkpoint is split into sequential binary chunks of at most 900 MiB. The release includes `model-00001-of-000NN.bin`, `shard-manifest.json`, `model-config.json`, `metrics.json`, `data-manifest.json`, and `MODEL_CARD.md`.
+## Data sources, Q&A, and licensing
 
-A small model may fit in one shard much smaller than 1 GB. The packager does **not** pad weights with meaningless bytes; it only creates additional shards when the real checkpoint needs them. The manifest contains exact byte sizes and SHA-256 checksums. Reassemble and verify with:
+The collector records each wiki's project, API endpoint, article URL, page ID, revision ID, source license notice, and license-policy URL. For OpenAssistant it records the dataset URL and pinned revision, prompt and answer message IDs, source file URL, and source-file SHA-256. User IDs are not copied into the manifest.
 
-```bash
+Source policies are not interchangeable. Wikipedia and the Wikibooks/Wikivoyage communities use Creative Commons/GFDL licensing regimes; Gentoo Wiki content is generally CC BY-SA 4.0; NixOS Wiki content is MIT; and the OASST1 dataset repository declares Apache-2.0. Individual pages, messages, imported excerpts, or embedded third-party material may have exceptions or additional attribution requirements. Review the source policy and page history links in \`data-manifest.json\` before redistributing text or a model.
+
+Stack Exchange/Stack Overflow is **not** scraped by this pipeline. Its current Acceptable Use Policy restricts automated collection of Network content for developing, training, testing, or improving generative AI/ML systems unless express prior written consent has been obtained. A site's Creative Commons content license does not itself waive that separate use restriction. The collector therefore uses OASST1 for conversational prompt/answer material instead; Stack Exchange can be reconsidered if written permission or an explicitly approved data route is available.
+
+## Resumable checkpoints and release files
+
+Each new checkpoint contains the model weights, named AdamW optimizer state, training metadata, cumulative \`global_step\`, and checksums. The metrics file records validation loss, current-run steps, cumulative steps, parameter counts, warm-started tensors, and optimizer states restored/saved.
+
+The release includes:
+
+- \`model-00001-of-000NN.bin\` and \`shard-manifest.json\`
+- \`model-config.json\` and \`metrics.json\`
+- \`data-manifest.json\` and the fresh \`training-corpus.txt\`
+- \`MODEL_CARD.md\`
+
+The sharder applies a **900 MiB maximum per file**, verifies every shard and the full checkpoint with SHA-256, and automatically creates as many sequential shards as necessary. There is no total shard-count or release-count cap in this workflow, and it does not delete older successful releases. Every successful daily run creates a new dated release; failed training or validation creates none.
+
+A small model may fit in one shard much smaller than 1 GB. The packager does **not** pad weights with meaningless bytes; it only creates additional shards when the real checkpoint needs them. Reassemble and verify with:
+
+\`\`\`bash
 python -m llm_experiment.shards join --manifest shard-manifest.json --output model.pt
-```
-
-## Data and licensing
-
-Training text is retrieved from English Wikipedia, Wikibooks, and Wikivoyage using their MediaWiki Action APIs. The manifest records the source project, API endpoint, page title, canonical URL, page ID, latest revision ID, source license notice, and project license-policy URL for every fetched page. It also records SHA-256 checksums for the train and validation text files.
-
-The projects have different licensing policies: Wikipedia text is generally CC BY-SA 4.0; Wikibooks text is generally dual-licensed under CC BY-SA 4.0 and the GNU Free Documentation License; and Wikivoyage written contributions are generally CC BY-SA 4.0 or a compatible license. Individual pages can contain exceptions, imported text, or third-party material with different terms. Review the linked page histories, license notices, and source policies before redistributing a dataset or model. The manifest helps locate attribution information but does not replace those checks.
+\`\`\`
 
 ## Reproducibility
 
-Each release records the model configuration, training parameters, random seed, source-page manifest, validation loss, and checkpoint checksum. The daily workflow uses a fixed seed and bounded compute settings; results can still vary across PyTorch versions and runner hardware.
+Each release records the model configuration, seed, current and replayed source manifest, train/validation hashes, metrics, checkpoint hash, and optimizer continuation metadata. Daily runs use bounded compute settings; results can still vary across PyTorch versions and runner hardware.
 
 ## License
 

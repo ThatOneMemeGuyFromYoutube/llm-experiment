@@ -1,4 +1,4 @@
-"""Train the byte-level Transformer and save a portable checkpoint."""
+"""Train the byte-level Transformer and save a resumable checkpoint."""
 
 import argparse
 import hashlib
@@ -61,9 +61,11 @@ def estimate_loss(
 
 
 def load_compatible_weights(
-    model: ByteLanguageModel, checkpoint_path: Path
+    model: ByteLanguageModel,
+    checkpoint_path: Path,
+    checkpoint_data: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
-    checkpoint = torch.load(
+    checkpoint = checkpoint_data or torch.load(
         checkpoint_path, map_location="cpu", weights_only=True
     )
     old_state = checkpoint.get("model_state_dict", {})
@@ -78,6 +80,66 @@ def load_compatible_weights(
         return 0, len(current_state)
     model.load_state_dict(compatible, strict=False)
     return len(compatible), len(current_state) - len(compatible)
+
+
+def optimizer_state_by_name(
+    model: ByteLanguageModel,
+    optimizer: torch.optim.Optimizer,
+) -> dict[str, dict[str, Any]]:
+    """Serialize optimizer slots by stable parameter name, not transient numeric IDs."""
+    result: dict[str, dict[str, Any]] = {}
+    for name, parameter in model.named_parameters():
+        state = optimizer.state.get(parameter)
+        if not state:
+            continue
+        saved: dict[str, Any] = {}
+        for key, value in state.items():
+            saved[key] = value.detach().cpu().clone() if torch.is_tensor(value) else value
+        result[name] = saved
+    return result
+
+
+def restore_optimizer_state_by_name(
+    model: ByteLanguageModel,
+    optimizer: torch.optim.Optimizer,
+    saved_state: dict[str, Any] | None,
+) -> int:
+    """Restore AdamW slots only when the parameter name and tensor shapes still match."""
+    if not isinstance(saved_state, dict):
+        return 0
+    parameters = dict(model.named_parameters())
+    restored = 0
+    for name, parameter_state in saved_state.items():
+        parameter = parameters.get(name)
+        if parameter is None or not isinstance(parameter_state, dict):
+            continue
+        normalized: dict[str, Any] = {}
+        compatible = True
+        for key, value in parameter_state.items():
+            if torch.is_tensor(value):
+                if key != "step" and value.ndim > 0 and value.shape != parameter.shape:
+                    compatible = False
+                    break
+                normalized[key] = (
+                    value.detach().clone().cpu()
+                    if key == "step"
+                    else value.detach().clone().to(parameter.device)
+                )
+            else:
+                normalized[key] = value
+        if compatible and normalized:
+            optimizer.state[parameter] = normalized
+            restored += 1
+    return restored
+
+
+def checkpoint_global_step(checkpoint: dict[str, Any] | None) -> int:
+    if not isinstance(checkpoint, dict):
+        return 0
+    training = checkpoint.get("training", {})
+    if not isinstance(training, dict):
+        return 0
+    return max(0, int(training.get("global_step", training.get("steps", 0))))
 
 
 def sha256_file(path: Path) -> str:
@@ -117,16 +179,34 @@ def run_training(
             raise RuntimeError("CUDA was requested but is unavailable.")
 
     model = ByteLanguageModel(config).to(device)
-    warm_started = 0
-    skipped_tensors = len(model.state_dict())
+    previous_payload: dict[str, Any] | None = None
     if previous_checkpoint is not None and previous_checkpoint.exists():
-        warm_started, skipped_tensors = load_compatible_weights(
-            model, previous_checkpoint
+        previous_payload = torch.load(
+            previous_checkpoint, map_location="cpu", weights_only=True
         )
+        warm_started, skipped_tensors = load_compatible_weights(
+            model, previous_checkpoint, previous_payload
+        )
+    else:
+        warm_started, skipped_tensors = 0, len(model.state_dict())
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=3e-4, weight_decay=0.1, betas=(0.9, 0.95)
     )
+    optimizer_restored = 0
+    previous_global_step = checkpoint_global_step(previous_payload)
+    if previous_payload is not None:
+        optimizer_restored = restore_optimizer_state_by_name(
+            model, optimizer, previous_payload.get("optimizer_state_by_name")
+        )
+    global_step = previous_global_step
+    print(
+        "Warm-started {0} tensors; restored optimizer state for {1} parameter(s); "
+        "starting at global step {2}.".format(
+            warm_started, optimizer_restored, global_step
+        )
+    )
+
     for step in range(max_iters):
         if step % eval_interval == 0 or step == max_iters - 1:
             current_metrics = estimate_loss(
@@ -138,8 +218,9 @@ def run_training(
                 device,
             )
             print(
-                "step {0:4d} | train {1:.4f} | validation {2:.4f}".format(
+                "step {0:4d} (global {1:6d}) | train {2:.4f} | validation {3:.4f}".format(
                     step,
+                    global_step + step,
                     current_metrics["train_loss"],
                     current_metrics["validation_loss"],
                 )
@@ -153,6 +234,7 @@ def run_training(
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
 
+    global_step += max_iters
     final_metrics = estimate_loss(
         model, train_data, val_data, batch_size, config.block_size, device
     )
@@ -171,15 +253,22 @@ def run_training(
     checkpoint = {
         "config": config_values,
         "model_state_dict": portable_state,
+        "optimizer_state_by_name": optimizer_state_by_name(model, optimizer),
         "training": {
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "seed": seed,
             "steps": max_iters,
+            "global_step": global_step,
+            "previous_global_step": previous_global_step,
             "batch_size": batch_size,
             "optimizer": "AdamW",
             "learning_rate": 3e-4,
             "warm_started_tensors": warm_started,
             "new_or_shape_changed_tensors": skipped_tensors,
+            "optimizer_state_parameters_restored": optimizer_restored,
+            "optimizer_state_parameters_saved": len(
+                optimizer_state_by_name(model, optimizer)
+            ),
             "data_manifest_sha256": data_manifest_sha,
         },
     }
@@ -187,6 +276,8 @@ def run_training(
     metrics = {
         **final_metrics,
         "steps": max_iters,
+        "global_step": global_step,
+        "previous_global_step": previous_global_step,
         "batch_size": batch_size,
         "seed": seed,
         "device": str(device),
@@ -194,6 +285,10 @@ def run_training(
         "architecture_revision": int(config_values.get("architecture_revision", 0)),
         "warm_started_tensors": warm_started,
         "new_or_shape_changed_tensors": skipped_tensors,
+        "optimizer_state_parameters_restored": optimizer_restored,
+        "optimizer_state_parameters_saved": len(
+            checkpoint["optimizer_state_by_name"]
+        ),
         "checkpoint_bytes": checkpoint_path.stat().st_size,
         "checkpoint_sha256": sha256_file(checkpoint_path),
         "data_manifest_sha256": data_manifest_sha,

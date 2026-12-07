@@ -34,11 +34,22 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
+      - name: Restore pinned OpenAssistant dataset cache
+        uses: actions/cache@v4
+        with:
+          path: data-cache
+          key: oasst1-ready-fdf72ae0827c1cda404aff25b6603abec9e3399b
+
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Fetch fresh daily data from Wikimedia projects
-        run: python -m llm_experiment.data --output-dir data --pages 30 --sources wikipedia,wikibooks,wikivoyage
+      - name: Fetch fresh daily data from technical wikis and community Q&A
+        run: python -m llm_experiment.data --output-dir data --cache-dir data-cache --pages 30 --sources wikipedia,wikibooks,wikivoyage,gentoo,nixos,openassistant --seed "$GITHUB_RUN_NUMBER"
+
+      - name: Preserve this run's fresh corpus for the next cycle
+        run: |
+          mkdir -p artifacts
+          cp data/train.txt artifacts/training-corpus.txt
 
       - name: Download previous successful release
         id: previous
@@ -46,14 +57,22 @@ jobs:
         run: |
           mkdir -p prior
           latest_tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""' 2>/dev/null || true)"
+          echo "tag=$latest_tag" >> "$GITHUB_OUTPUT"
           if [[ -n "$latest_tag" ]]; then
             echo "Found previous release: $latest_tag"
             gh release download "$latest_tag" \
               --repo "$GITHUB_REPOSITORY" \
               --dir prior \
               --pattern "model-config.json" \
+              --pattern "data-manifest.json" \
               --pattern "shard-manifest.json" \
               --pattern "model-*.bin"
+            if ! gh release download "$latest_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --dir prior \
+              --pattern "training-corpus.txt"; then
+              echo "Previous release predates rolling corpus replay; this run will still warm-start its model weights."
+            fi
             if [[ -f prior/shard-manifest.json ]]; then
               python -m llm_experiment.shards join \
                 --manifest prior/shard-manifest.json \
@@ -66,6 +85,21 @@ jobs:
             echo "has_previous=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_previous=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Replay the previous release's fresh training corpus
+        shell: bash
+        env:
+          PREVIOUS_RELEASE: ${{ steps.previous.outputs.tag }}
+        run: |
+          if [[ -s prior/training-corpus.txt && -s prior/data-manifest.json ]]; then
+            python -m llm_experiment.replay \
+              --data-dir data \
+              --previous-corpus prior/training-corpus.txt \
+              --previous-manifest prior/data-manifest.json \
+              --previous-release "$PREVIOUS_RELEASE"
+          else
+            echo "No verified prior corpus available; using this run's fresh corpus and continuing from prior weights."
           fi
 
       - name: Create next architecture configuration
@@ -92,6 +126,7 @@ jobs:
               --batch-size 8 \
               --eval-interval 100 \
               --device cpu \
+              --seed "$GITHUB_RUN_NUMBER" \
               --previous-checkpoint prior/model.pt
           else
             python -m llm_experiment.train \
@@ -101,7 +136,8 @@ jobs:
               --max-iters 500 \
               --batch-size 8 \
               --eval-interval 100 \
-              --device cpu
+              --device cpu \
+              --seed "$GITHUB_RUN_NUMBER"
           fi
 
       - name: Package checkpoint into release-sized shards
@@ -115,17 +151,19 @@ jobs:
           cat > artifacts/MODEL_CARD.md <<'MODEL_CARD'
           # LLM Experiment — Daily Model
 
-          This is a small byte-level decoder-only Transformer trained from scratch or
-          warm-started from shape-compatible tensors in the preceding release.
+          This is a byte-level decoder-only Transformer. Compatible model weights and
+          AdamW optimizer moments are resumed from the preceding successful release.
+          The current fresh corpus is attached for one-cycle replay by the next run.
 
-          - Architecture configuration: model-config.json
-          - Evaluation: metrics.json
-          - Training-data provenance and page attribution: data-manifest.json
-          - Checkpoint integrity and shard list: shard-manifest.json
+          - Evaluation and cumulative optimizer steps: metrics.json
+          - Source attribution, licenses, and dataset hashes: data-manifest.json
+          - Fresh corpus replay asset: training-corpus.txt
+          - Per-shard and whole-checkpoint checksums: shard-manifest.json
 
-          The training sample may contain English Wikipedia, Wikibooks, and Wikivoyage text.
-          Review the page-level source URLs, revision IDs, project license policies, and
-          attribution/share-alike terms in data-manifest.json before redistributing. The model is experimental and can generate
+          Sources can include Wikipedia, Wikibooks, Wikivoyage, Gentoo Wiki, the
+          MIT-licensed NixOS Wiki, and the pinned Apache-2.0 OpenAssistant OASST1
+          conversation dataset. Review page-level source policies and attribution
+          records before redistribution. The model is experimental and may generate
           inaccurate or incoherent text; it is not a verified knowledge base.
           MODEL_CARD
 
@@ -137,6 +175,7 @@ jobs:
             artifacts/model-config.json \
             artifacts/metrics.json \
             artifacts/data-manifest.json \
+            artifacts/training-corpus.txt \
             artifacts/shard-manifest.json \
             artifacts/MODEL_CARD.md \
             artifacts/release-assets/model-*.bin \
