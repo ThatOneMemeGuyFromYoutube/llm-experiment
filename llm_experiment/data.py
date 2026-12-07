@@ -26,7 +26,7 @@ def fetch_random_pages(target_pages: int = 30) -> list[dict[str, Any]]:
     attempts = 0
     # Random pages are filtered for length and disambiguation pages, so a
     # batch of ten often yields far fewer than ten training examples.
-    max_attempts = max(12, target_pages * 2)
+    max_attempts = max(120, target_pages * 8)
     while len(pages) < target_pages and attempts < max_attempts:
         attempts += 1
         query = {
@@ -61,7 +61,7 @@ def fetch_random_pages(target_pages: int = 30) -> list[dict[str, Any]]:
                         not page_id
                         or page_id in known_ids
                         or not title
-                        or len(extract) < 500
+                        or len(extract) < 300
                         or "may refer to:" in extract[:500].lower()
                     ):
                         continue
@@ -92,7 +92,8 @@ def fetch_random_pages(target_pages: int = 30) -> list[dict[str, Any]]:
 
     if len(pages) < 4:
         raise RuntimeError(
-            f"The Wikimedia API returned only {len(pages)} usable pages; need at least 4."
+            f"The Wikimedia API returned only {len(pages)} usable pages after "
+            f"{attempts} batches; need at least 4. Try again later or reduce --pages."
         )
     return pages
 
