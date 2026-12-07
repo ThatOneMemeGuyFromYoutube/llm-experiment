@@ -37,8 +37,8 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Fetch fresh daily data
-        run: python -m llm_experiment.data --output-dir data --pages 30
+      - name: Fetch fresh daily data from Wikimedia projects
+        run: python -m llm_experiment.data --output-dir data --pages 30 --sources wikipedia,wikibooks,wikivoyage
 
       - name: Download previous successful release
         id: previous
@@ -123,9 +123,9 @@ jobs:
           - Training-data provenance and page attribution: data-manifest.json
           - Checkpoint integrity and shard list: shard-manifest.json
 
-          The training sample contains Wikipedia text. Review the page-level source
-          URLs and CC BY-SA attribution/share-alike terms in the data manifest before
-          redistributing this checkpoint. The model is experimental and can generate
+          The training sample may contain English Wikipedia, Wikibooks, and Wikivoyage text.
+          Review the page-level source URLs, revision IDs, project license policies, and
+          attribution/share-alike terms in data-manifest.json before redistributing. The model is experimental and can generate
           inaccurate or incoherent text; it is not a verified knowledge base.
           MODEL_CARD
 
