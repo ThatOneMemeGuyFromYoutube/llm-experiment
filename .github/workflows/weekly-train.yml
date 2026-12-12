@@ -215,7 +215,7 @@ jobs:
 
       - name: Build release-visible training run report
         env:
-          PREVIOUS_RELEASE: \${{ steps.previous.outputs.tag }}
+          PREVIOUS_RELEASE: ${{ steps.previous.outputs.tag }}
         run: |
           python - <<'PY'
           import json
