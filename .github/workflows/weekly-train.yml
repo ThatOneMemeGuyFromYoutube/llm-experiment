@@ -23,6 +23,18 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Initialize release-visible run log
+        run: |
+          mkdir -p artifacts
+          {
+            echo "# Training run log"
+            echo "Run: $GITHUB_RUN_NUMBER (ID $GITHUB_RUN_ID)"
+            echo "Commit: $GITHUB_SHA"
+            echo "Event: $GITHUB_EVENT_NAME"
+            echo "Ref: $GITHUB_REF"
+            echo
+          } > artifacts/training-run.log
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -41,15 +53,16 @@ jobs:
           key: oasst1-ready-fdf72ae0827c1cda404aff25b6603abec9e3399b
 
       - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+        run: python -m unittest discover -s tests -v 2>&1 | tee -a artifacts/training-run.log
 
       - name: Fetch fresh daily data from technical wikis and community Q&A
-        run: python -m llm_experiment.data --output-dir data --cache-dir data-cache --pages 5000 --sources wikipedia,wikibooks,wikivoyage,gentoo,nixos,openassistant --seed "$GITHUB_RUN_NUMBER"
+        run: python -m llm_experiment.data --output-dir data --cache-dir data-cache --pages 5000 --sources wikipedia,wikibooks,wikivoyage,gentoo,nixos,openassistant --seed "$GITHUB_RUN_NUMBER" 2>&1 | tee -a artifacts/training-run.log
 
       - name: Preserve this run's fresh corpus for the next cycle
         run: |
           mkdir -p artifacts
           cp data/train.txt artifacts/training-corpus.txt
+          echo "Saved fresh training corpus ($(wc -c < artifacts/training-corpus.txt) bytes)." | tee -a artifacts/training-run.log
 
       - name: Download previous successful release
         id: previous
@@ -103,53 +116,59 @@ jobs:
         env:
           PREVIOUS_RELEASE: ${{ steps.previous.outputs.tag }}
         run: |
-          if [[ -s prior/training-corpus.txt && -s prior/data-manifest.json ]]; then
-            python -m llm_experiment.replay \
-              --data-dir data \
-              --previous-corpus prior/training-corpus.txt \
-              --previous-manifest prior/data-manifest.json \
-              --previous-release "$PREVIOUS_RELEASE"
-          else
-            echo "No verified prior corpus available; using this run's fresh corpus and continuing from prior weights."
-          fi
+          {
+            if [[ -s prior/training-corpus.txt && -s prior/data-manifest.json ]]; then
+              python -m llm_experiment.replay \
+                --data-dir data \
+                --previous-corpus prior/training-corpus.txt \
+                --previous-manifest prior/data-manifest.json \
+                --previous-release "$PREVIOUS_RELEASE"
+            else
+              echo "No verified prior corpus available; using this run's fresh corpus and continuing from prior weights."
+            fi
+          } 2>&1 | tee -a artifacts/training-run.log
 
       - name: Create next architecture configuration
         run: |
-          if [[ -f prior/model-config.json ]]; then
-            python -m llm_experiment.upgrade \
-              --previous-config prior/model-config.json \
-              --output artifacts/model-config.json
-          else
-            python -m llm_experiment.upgrade \
-              --output artifacts/model-config.json
-          fi
+          {
+            if [[ -f prior/model-config.json ]]; then
+              python -m llm_experiment.upgrade \
+                --previous-config prior/model-config.json \
+                --output artifacts/model-config.json
+            else
+              python -m llm_experiment.upgrade \
+                --output artifacts/model-config.json
+            fi
+          } 2>&1 | tee -a artifacts/training-run.log
 
       - name: Train and evaluate candidate model
         shell: bash
         run: |
           mkdir -p artifacts
-          if [[ -f prior/model.pt ]]; then
-            python -m llm_experiment.train \
-              --data-dir data \
-              --config artifacts/model-config.json \
-              --output-dir artifacts \
-              --max-iters 750 \
-              --batch-size 8 \
-              --eval-interval 100 \
-              --device cpu \
-              --seed "$GITHUB_RUN_NUMBER" \
-              --previous-checkpoint prior/model.pt
-          else
-            python -m llm_experiment.train \
-              --data-dir data \
-              --config artifacts/model-config.json \
-              --output-dir artifacts \
-              --max-iters 750 \
-              --batch-size 8 \
-              --eval-interval 100 \
-              --device cpu \
-              --seed "$GITHUB_RUN_NUMBER"
-          fi
+          {
+            if [[ -f prior/model.pt ]]; then
+              python -m llm_experiment.train \
+                --data-dir data \
+                --config artifacts/model-config.json \
+                --output-dir artifacts \
+                --max-iters 750 \
+                --batch-size 8 \
+                --eval-interval 100 \
+                --device cpu \
+                --seed "$GITHUB_RUN_NUMBER" \
+                --previous-checkpoint prior/model.pt
+            else
+              python -m llm_experiment.train \
+                --data-dir data \
+                --config artifacts/model-config.json \
+                --output-dir artifacts \
+                --max-iters 750 \
+                --batch-size 8 \
+                --eval-interval 100 \
+                --device cpu \
+                --seed "$GITHUB_RUN_NUMBER"
+            fi
+          } 2>&1 | tee -a artifacts/training-run.log
 
       - name: Package checkpoint into release-sized shards
         run: |
@@ -169,7 +188,7 @@ jobs:
 
           model_files = list(Path("artifacts/release-assets").glob("model-*.bin"))
           corpus_files = list(Path("artifacts/corpus-assets").glob("training-corpus-*.txt"))
-          metadata_files = 6  # config, metrics, data manifest, manifests, and model card
+          metadata_files = 8  # model/data metadata, model card, run report, and run log
           total_assets = len(model_files) + len(corpus_files) + metadata_files
           print(f"Release asset plan: {len(model_files)} model shards + {len(corpus_files)} corpus chunks + {metadata_files} metadata files = {total_assets}")
           if total_assets > 1000:
@@ -194,6 +213,98 @@ jobs:
           inaccurate or incoherent text; it is not a verified knowledge base.
           MODEL_CARD
 
+      - name: Build release-visible training run report
+        env:
+          PREVIOUS_RELEASE: \${{ steps.previous.outputs.tag }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          metrics = json.loads(Path("artifacts/metrics.json").read_text(encoding="utf-8"))
+          manifest = json.loads(Path("data/data-manifest.json").read_text(encoding="utf-8"))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_number = os.environ["GITHUB_RUN_NUMBER"]
+          base = os.environ["GITHUB_SERVER_URL"] + "/" + repo
+          run_url = base + "/actions/runs/" + run_id
+          commit_url = base + "/commit/" + os.environ["GITHUB_SHA"]
+          previous = os.environ.get("PREVIOUS_RELEASE", "")
+          tag = "daily-" + datetime.now(timezone.utc).strftime("%Y%m%d") + "-" + run_number
+          compare_url = base + "/compare/" + previous + "..." + tag if previous else base + "/commits/" + tag
+
+          def fmt(value):
+              return f"{value:,}" if isinstance(value, (int, float)) else str(value)
+
+          def mib(value):
+              return f"{value / (1024 * 1024):,.2f} MiB" if isinstance(value, (int, float)) else "n/a"
+
+          source_lines = [
+              f"| {source.get('name', source.get('id', 'unknown'))} | {fmt(source.get('documents_collected', 0))} |"
+              for source in manifest.get("sources", [])
+          ] or ["| No source summary available | — |"]
+          split = manifest.get("split", {})
+          report = f"""# Daily model refresh — {tag}
+
+          **Status:** Successful release. This report is attached only when the workflow reaches release publication.
+
+          ## Run details
+
+          | Field | Value |
+          |---|---|
+          | GitHub Actions run | [Run #{run_number} (ID {run_id})]({run_url}) |
+          | Trigger | {os.environ.get('GITHUB_EVENT_NAME', 'unknown')} |
+          | Branch/ref | {os.environ.get('GITHUB_REF', 'unknown')} |
+          | Commit | [{os.environ['GITHUB_SHA'][:12]}]({commit_url}) |
+          | Previous release | {previous or 'None — baseline run'} |
+          | Changes | [Compare release changes]({compare_url}) |
+
+          ## Training results
+
+          | Metric | Result |
+          |---|---:|
+          | Training loss | {metrics.get('train_loss', 'n/a')} |
+          | Validation loss | {metrics.get('validation_loss', 'n/a')} |
+          | Iterations this run | {fmt(metrics.get('steps', 'n/a'))} |
+          | Cumulative optimizer steps | {fmt(metrics.get('global_step', 'n/a'))} |
+          | Parameters | {fmt(metrics.get('parameter_count', 'n/a'))} |
+          | Architecture revision | {fmt(metrics.get('architecture_revision', 'n/a'))} |
+          | Warm-started tensors | {fmt(metrics.get('warm_started_tensors', 'n/a'))} |
+          | Optimizer parameter states restored | {fmt(metrics.get('optimizer_state_parameters_restored', 'n/a'))} |
+          | Checkpoint size | {mib(metrics.get('checkpoint_bytes', 0))} |
+          | Checkpoint SHA-256 | {metrics.get('checkpoint_sha256', 'n/a')} |
+
+          ## Dataset collected
+
+          | Source | Documents/conversations |
+          |---|---:|
+          {chr(10).join(source_lines)}
+
+          | Split metric | Result |
+          |---|---:|
+          | Training documents | {fmt(split.get('training_pages', 'n/a'))} |
+          | Validation documents | {fmt(split.get('validation_pages', 'n/a'))} |
+          | Training text | {mib(split.get('training_bytes', 0))} |
+          | Validation text | {mib(split.get('validation_bytes', 0))} |
+
+          ## Run settings
+
+          - Iterations: 750
+          - Batch size: 8
+          - Evaluation interval: 100
+          - Device: CPU
+          - Seed: {run_number}
+
+          ## Detailed output
+
+          The attached training-run.log contains captured unit-test, data-collection, replay, configuration, and training console output. The run link above opens the complete GitHub Actions job logs.
+          """
+          Path("artifacts/RUN_REPORT.md").write_text(report, encoding="utf-8")
+          print("Created release run report for " + run_url)
+          PY
+
       - name: Publish dated GitHub Release
         shell: bash
         run: |
@@ -206,7 +317,9 @@ jobs:
             artifacts/corpus-assets/training-corpus-manifest.json \
             artifacts/corpus-assets/training-corpus-*.txt \
             artifacts/MODEL_CARD.md \
+            artifacts/RUN_REPORT.md \
+            artifacts/training-run.log \
             artifacts/release-assets/model-*.bin \
             --repo "$GITHUB_REPOSITORY" \
             --title "Daily model refresh ${tag}" \
-            --generate-notes
+            --notes-file artifacts/RUN_REPORT.md
