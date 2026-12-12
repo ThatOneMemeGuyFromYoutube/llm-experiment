@@ -19,11 +19,11 @@ def make_next_config(previous: dict[str, Any] | None) -> dict[str, Any]:
     old_width = int(config.get("n_embd", 128))
     new_layers = old_layers
     new_width = old_width
-    if old_layers < 6:
+    if old_layers < 16:
         new_layers = old_layers + 1
         note = "Added one decoder block ({0} -> {1}).".format(old_layers, new_layers)
-    elif old_width < 256:
-        new_width = min(256, old_width + 32)
+    elif old_width < 384:
+        new_width = min(384, old_width + 32)
         note = "Increased embedding width ({0} -> {1}).".format(old_width, new_width)
     else:
         note = "Architecture reached the configured capacity ceiling; retained dimensions."
@@ -36,7 +36,7 @@ def make_next_config(previous: dict[str, Any] | None) -> dict[str, Any]:
     config["architecture_notes"] = note
     if config["n_embd"] % config["n_head"] != 0:
         raise ValueError("Architecture progression produced an invalid head dimension.")
-    if config["n_layer"] > 6 or config["n_embd"] > 256:
+    if config["n_layer"] > 16 or config["n_embd"] > 384:
         raise ValueError("Architecture progression exceeded its configured safety limits.")
     return config
 

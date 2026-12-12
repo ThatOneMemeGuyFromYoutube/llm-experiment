@@ -7,6 +7,14 @@ from llm_experiment.shards import join_shards, split_checkpoint
 
 
 class ShardTests(unittest.TestCase):
+    def test_split_rejects_excessive_shard_count(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "checkpoint.pt"
+            source.write_bytes(b"0123456789" * 10)
+            with self.assertRaises(ValueError):
+                split_checkpoint(source, root / "shards", max_shard_bytes=10, max_shards=5)
+
     def test_split_and_join_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

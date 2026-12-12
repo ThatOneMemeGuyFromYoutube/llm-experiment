@@ -558,8 +558,8 @@ def main() -> None:
         help="Comma-separated source IDs; defaults to all configured sources.",
     )
     args = parser.parse_args()
-    if args.pages < 4 or args.pages > 50:
-        parser.error("--pages must be between 4 and 50.")
+    if args.pages < 4 or args.pages > 10000:
+        parser.error("--pages must be between 4 and 10000.")
     source_ids = [
         source_id.strip()
         for source_id in args.sources.split(",")

@@ -15,7 +15,7 @@ concurrency:
 jobs:
   train-and-release:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
       PYTHONUNBUFFERED: "1"
@@ -44,7 +44,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Fetch fresh daily data from technical wikis and community Q&A
-        run: python -m llm_experiment.data --output-dir data --cache-dir data-cache --pages 30 --sources wikipedia,wikibooks,wikivoyage,gentoo,nixos,openassistant --seed "$GITHUB_RUN_NUMBER"
+        run: python -m llm_experiment.data --output-dir data --cache-dir data-cache --pages 5000 --sources wikipedia,wikibooks,wikivoyage,gentoo,nixos,openassistant --seed "$GITHUB_RUN_NUMBER"
 
       - name: Preserve this run's fresh corpus for the next cycle
         run: |
@@ -67,11 +67,22 @@ jobs:
               --pattern "data-manifest.json" \
               --pattern "shard-manifest.json" \
               --pattern "model-*.bin"
-            if ! gh release download "$latest_tag" \
+            gh release download "$latest_tag" \
               --repo "$GITHUB_REPOSITORY" \
               --dir prior \
-              --pattern "training-corpus.txt"; then
-              echo "Previous release predates rolling corpus replay; this run will still warm-start its model weights."
+              --pattern "training-corpus-*.txt" \
+              --pattern "training-corpus-manifest.json" || true
+            if [[ -f prior/training-corpus-manifest.json ]]; then
+              python -m llm_experiment.corpus join \
+                --manifest prior/training-corpus-manifest.json \
+                --output prior/training-corpus.txt
+            elif [[ ! -s prior/training-corpus.txt ]]; then
+              if ! gh release download "$latest_tag" \
+                --repo "$GITHUB_REPOSITORY" \
+                --dir prior \
+                --pattern "training-corpus.txt"; then
+                echo "Previous release predates rolling corpus replay; this run will still warm-start its model weights."
+              fi
             fi
             if [[ -f prior/shard-manifest.json ]]; then
               python -m llm_experiment.shards join \
@@ -122,7 +133,7 @@ jobs:
               --data-dir data \
               --config artifacts/model-config.json \
               --output-dir artifacts \
-              --max-iters 500 \
+              --max-iters 750 \
               --batch-size 8 \
               --eval-interval 100 \
               --device cpu \
@@ -133,7 +144,7 @@ jobs:
               --data-dir data \
               --config artifacts/model-config.json \
               --output-dir artifacts \
-              --max-iters 500 \
+              --max-iters 750 \
               --batch-size 8 \
               --eval-interval 100 \
               --device cpu \
@@ -145,9 +156,25 @@ jobs:
           python -m llm_experiment.shards split \
             --input artifacts/model.pt \
             --output-dir artifacts/release-assets \
-            --max-shard-mib 900
+            --max-shard-mib 8 --max-shards 990
           cp data/data-manifest.json artifacts/data-manifest.json
           cp artifacts/release-assets/shard-manifest.json artifacts/shard-manifest.json
+          python -m llm_experiment.corpus split \
+            --input artifacts/training-corpus.txt \
+            --output-dir artifacts/corpus-assets \
+            --max-shard-mib 1 \
+            --max-shards 990
+          python - <<'PY'
+          from pathlib import Path
+
+          model_files = list(Path("artifacts/release-assets").glob("model-*.bin"))
+          corpus_files = list(Path("artifacts/corpus-assets").glob("training-corpus-*.txt"))
+          metadata_files = 6  # config, metrics, data manifest, manifests, and model card
+          total_assets = len(model_files) + len(corpus_files) + metadata_files
+          print(f"Release asset plan: {len(model_files)} model shards + {len(corpus_files)} corpus chunks + {metadata_files} metadata files = {total_assets}")
+          if total_assets > 1000:
+              raise SystemExit("Refusing to publish: GitHub releases allow at most 1,000 assets.")
+          PY
           cat > artifacts/MODEL_CARD.md <<'MODEL_CARD'
           # LLM Experiment — Daily Model
 
@@ -157,7 +184,7 @@ jobs:
 
           - Evaluation and cumulative optimizer steps: metrics.json
           - Source attribution, licenses, and dataset hashes: data-manifest.json
-          - Fresh corpus replay asset: training-corpus.txt
+          - Fresh corpus replay assets: checksummed 1 MiB training-corpus chunks
           - Per-shard and whole-checkpoint checksums: shard-manifest.json
 
           Sources can include Wikipedia, Wikibooks, Wikivoyage, Gentoo Wiki, the
@@ -175,8 +202,9 @@ jobs:
             artifacts/model-config.json \
             artifacts/metrics.json \
             artifacts/data-manifest.json \
-            artifacts/training-corpus.txt \
             artifacts/shard-manifest.json \
+            artifacts/corpus-assets/training-corpus-manifest.json \
+            artifacts/corpus-assets/training-corpus-*.txt \
             artifacts/MODEL_CARD.md \
             artifacts/release-assets/model-*.bin \
             --repo "$GITHUB_REPOSITORY" \

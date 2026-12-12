@@ -1,15 +1,15 @@
 # LLM Experiment
 
-A small, from-scratch byte-level causal language model implemented in PyTorch.
+A continuously expanding, from-scratch byte-level causal language model implemented in PyTorch.
 
 ## What this repository does
 
 - Trains a compact decoder-only Transformer on fresh daily text from technical wikis and an open human conversation dataset.
 - Warm-starts compatible model tensors and restores AdamW optimizer moments from the last successful release.
 - Replays the previous release's fresh training corpus once, while older knowledge persists in the model weights.
-- Advances the architecture conservatively on each successful daily run (depth first, then width), within explicit size limits.
+- Advances the architecture conservatively on each successful daily run (depth first, then width), within an expanded 16-layer / 384-dimension architecture ceiling.
 - Evaluates the candidate model and records its configuration, source provenance, dataset checksums, and metrics.
-- Publishes every successful checkpoint as a dated GitHub Release. Each checkpoint shard is at most **900 MiB**; the packager creates as many shards as the real checkpoint requires.
+- Publishes every successful checkpoint as a dated GitHub Release. Model checkpoints are split into **8 MiB** verified shards and fresh training corpora into **1 MiB** verified chunks. Each release preflights its combined assets against GitHub's 1,000-asset-per-release ceiling.
 
 The model is intentionally a small experiment, not a competitive general-purpose assistant. It learns next-byte continuation from its training corpus and may produce incoherent or factually incorrect text.
 
@@ -37,7 +37,7 @@ The OpenAssistant source file is pinned to a dataset revision and its downloaded
 To select a subset, pass comma-separated source IDs:
 
 \`\`\`bash
-python -m llm_experiment.data --output-dir data --cache-dir data-cache --pages 30 --sources wikipedia,gentoo,nixos,openassistant
+python -m llm_experiment.data --output-dir data --cache-dir data-cache --pages 5000 --sources wikipedia,gentoo,nixos,openassistant
 \`\`\`
 
 For a CPU-friendly local smoke run:
@@ -50,7 +50,7 @@ python -m llm_experiment.train --data-dir data --config configs/default.json --o
 
 GitHub Actions runs every day at 04:17 UTC and can also be started manually from the Actions tab. Each run:
 
-1. Collects fresh wiki articles and OpenAssistant conversation pairs, then writes a page/message-level provenance manifest and train/validation SHA-256 hashes.
+1. Collects up to 5,000 fresh wiki articles and OpenAssistant conversation pairs, then writes a page/message-level provenance manifest and train/validation SHA-256 hashes.
 2. Saves the fresh training text as \`training-corpus.txt\` for the next cycle.
 3. Downloads the latest successful release, verifies and reassembles its checkpoint shards, and loads all compatible model tensors.
 4. Restores compatible AdamW optimizer slots by stable parameter name and tensor shape. New architecture parameters, or parameters whose shapes changed, start with fresh initialization/state.
@@ -80,9 +80,9 @@ The release includes:
 - \`data-manifest.json\` and the fresh \`training-corpus.txt\`
 - \`MODEL_CARD.md\`
 
-The sharder applies a **900 MiB maximum per file**, verifies every shard and the full checkpoint with SHA-256, and automatically creates as many sequential shards as necessary. There is no total shard-count or release-count cap in this workflow, and it does not delete older successful releases. Every successful daily run creates a new dated release; failed training or validation creates none.
+The packager writes model files in **8 MiB** chunks and the fresh text corpus in **1 MiB** chunks, with per-chunk and whole-file SHA-256 verification. It allows up to 1,000 combined release assets (including metadata) and stops before exceeding that cap. Releases are not deleted automatically; every successful daily run creates a new dated release, while failed training or validation creates none.
 
-A small model may fit in one shard much smaller than 1 GB. The packager does **not** pad weights with meaningless bytes; it only creates additional shards when the real checkpoint needs them. Reassemble and verify with:
+Shards contain real checkpoint bytes; the packager does **not** pad weights with meaningless data. The smaller 8 MiB part size makes multi-file checkpoints visible earlier while leaving ample headroom below GitHub's per-file limit. Reassemble and verify with:
 
 \`\`\`bash
 python -m llm_experiment.shards join --manifest shard-manifest.json --output model.pt

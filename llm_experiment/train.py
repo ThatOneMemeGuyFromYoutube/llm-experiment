@@ -18,7 +18,10 @@ def read_tokens(path: Path) -> torch.Tensor:
     raw = path.read_bytes()
     if not raw:
         raise ValueError("Training data file is empty: " + str(path))
-    return torch.tensor(list(raw), dtype=torch.long)
+    # Avoid materializing a Python integer object for every byte in large corpora.
+    # Convert the byte buffer directly to a compact uint8 view, then widen once for
+    # embedding lookup indices.
+    return torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(dtype=torch.long)
 
 
 def get_batch(

@@ -13,7 +13,10 @@ COPY_BUFFER = 1024 * 1024
 
 
 def split_checkpoint(
-    source: Path, output_dir: Path, max_shard_bytes: int = 900 * MIB
+    source: Path,
+    output_dir: Path,
+    max_shard_bytes: int = 8 * MIB,
+    max_shards: int = 990,
 ) -> dict[str, Any]:
     if max_shard_bytes < 1:
         raise ValueError("max_shard_bytes must be positive.")
@@ -24,7 +27,13 @@ def split_checkpoint(
     for stale_file in output_dir.glob("model-*-of-*.bin"):
         stale_file.unlink()
 
+    if max_shards < 1:
+        raise ValueError("max_shards must be positive.")
     part_count = math.ceil(source_size / max_shard_bytes)
+    if part_count > max_shards:
+        raise ValueError(
+            f"Checkpoint needs {part_count} shards, exceeding the {max_shards}-shard limit."
+        )
     shards = []
     full_digest = hashlib.sha256()
     with source.open("rb") as input_handle:
@@ -112,7 +121,8 @@ def main() -> None:
     split_parser = commands.add_parser("split", help="split a checkpoint into release-sized chunks")
     split_parser.add_argument("--input", type=Path, required=True)
     split_parser.add_argument("--output-dir", type=Path, required=True)
-    split_parser.add_argument("--max-shard-mib", type=int, default=900)
+    split_parser.add_argument("--max-shard-mib", type=int, default=8)
+    split_parser.add_argument("--max-shards", type=int, default=990)
     join_parser = commands.add_parser("join", help="verify and reassemble checkpoint shards")
     join_parser.add_argument("--manifest", type=Path, required=True)
     join_parser.add_argument("--output", type=Path, required=True)
@@ -120,7 +130,10 @@ def main() -> None:
 
     if args.command == "split":
         manifest = split_checkpoint(
-            args.input, args.output_dir, args.max_shard_mib * MIB
+            args.input,
+            args.output_dir,
+            args.max_shard_mib * MIB,
+            args.max_shards,
         )
         print(
             "Wrote {0} shard(s), {1} bytes total.".format(
