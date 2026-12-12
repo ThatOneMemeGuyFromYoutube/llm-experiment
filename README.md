@@ -55,7 +55,7 @@ GitHub Actions runs every day at 04:17 UTC and can also be started manually from
 3. Downloads the latest successful release, verifies and reassembles its checkpoint shards, and loads all compatible model tensors.
 4. Restores compatible AdamW optimizer slots by stable parameter name and tensor shape. New architecture parameters, or parameters whose shapes changed, start with fresh initialization/state.
 5. Verifies the prior release's \`training-corpus.txt\` against its data-manifest checksum and replays that one-cycle corpus alongside the new data. Replayed page/message provenance is marked in the current manifest.
-6. Trains, evaluates on the held-out split, packages the real checkpoint and metadata, then publishes a dated release only if every preceding step succeeds.
+6. Trains and evaluates on the held-out split, captures key console output, then publishes the checkpoint with a release-page run report and training log. The report links to the matching GitHub Actions run and records metrics, source counts, the commit, and the previous release.
 
 This is continuous **weight and optimizer-state training**, not a full uninterrupted process: each daily run starts a new process and optimizer object, then restores the saved AdamW moments. The previous run's fresh text is replayed once; older corpora are not all concatenated forever, because that would make daily training grow without bound. Their learned information remains in the model weights and optimizer state.
 
@@ -75,12 +75,14 @@ Each new checkpoint contains the model weights, named AdamW optimizer state, tra
 
 The release includes:
 
-- \`model-00001-of-000NN.bin\` and \`shard-manifest.json\`
-- \`model-config.json\` and \`metrics.json\`
-- \`data-manifest.json\` and the fresh \`training-corpus.txt\`
-- \`MODEL_CARD.md\`
+- Model checkpoint shards and the shard manifest
+- Model configuration and training metrics
+- Data provenance manifest and checksummed 1 MiB training-corpus chunks
+- Model card
+- Run report (shown in the release description and attached as RUN_REPORT.md), with a direct link to the matching Actions run
+- training-run.log with captured unit-test, collection, replay, configuration, and training output
 
-The packager writes model files in **8 MiB** chunks and the fresh text corpus in **1 MiB** chunks, with per-chunk and whole-file SHA-256 verification. It allows up to 1,000 combined release assets (including metadata) and stops before exceeding that cap. Releases are not deleted automatically; every successful daily run creates a new dated release, while failed training or validation creates none.
+The packager writes model files in **8 MiB** chunks and the fresh text corpus in **1 MiB** chunks, with per-chunk and whole-file SHA-256 verification. It reserves room for the run report and training log, allows up to 1,000 combined release assets (including metadata), and stops before exceeding that cap. Releases are not deleted automatically; every successful daily run creates a new dated release, while failed training or validation creates none.
 
 Shards contain real checkpoint bytes; the packager does **not** pad weights with meaningless data. The smaller 8 MiB part size makes multi-file checkpoints visible earlier while leaving ample headroom below GitHub's per-file limit. Reassemble and verify with:
 
